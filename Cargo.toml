@@ -1,0 +1,21 @@
+[package]
+name = "sonos-mgr"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Group Sonos rooms, set their volumes and follow the music between them, over the local network"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/vanackere/sonos-mgr"
+keywords = ["sonos", "upnp", "audio", "multiroom"]
+categories = ["multimedia::audio", "network-programming"]
+
+[dependencies]
+log = "0.4"
+roxmltree = "0.21"
+thiserror = "2"
+ureq = { version = "3", default-features = false }
+url = "2"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
