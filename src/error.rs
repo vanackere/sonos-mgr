@@ -30,14 +30,18 @@ pub enum Error {
         /// What is wrong with it.
         reason: String,
     },
-    /// No room of the household has this player ID or name.
+    /// No room of the household, or of the group given, has this player ID or
+    /// name.
     #[error("unknown room or player ID: {0}")]
     UnknownRoom(String),
     /// The room is alone in its group, so it has nothing to leave.
     #[error("{0} is the only room in its group")]
     OnlyRoom(String),
-    /// The players took the command, but did not report the change in time or
-    /// someone else changed the group meanwhile.
+    /// This player leads no group, or not any more.
+    #[error("player {0} does not lead a group")]
+    NotLeading(String),
+    /// The players did not report the change in time, or someone else changed
+    /// the group meanwhile.
     #[error("Sonos did not confirm the group change")]
     Unconfirmed,
     /// The network could not be searched.

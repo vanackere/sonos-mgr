@@ -2,11 +2,12 @@
 
 mod fake;
 
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use fake::Fake;
-use sonos_mgr::{Error, Followed, Generation, Household};
+use sonos_mgr::{Error, Failure, Followed, Generation, Household, Http, Request, Response};
 
 const A: &str = "RINCON_A";
 const B: &str = "RINCON_B";
@@ -43,14 +44,18 @@ fn a_room_joins_and_leaves() {
     assert_eq!(h.join(B, A).unwrap().name(), "A + B");
     assert_eq!(fake.state().told.len(), told);
 
-    assert_eq!(h.leave(B).unwrap().name(), "A");
-    assert_eq!(h.leave(B), Err(Error::OnlyRoom("B".into())));
+    assert_eq!(h.leave(B, A).unwrap().name(), "A");
+    // It has left already, so nothing is sent.
+    let told = fake.state().told.len();
+    assert_eq!(h.leave(B, A).unwrap().name(), "A");
+    assert_eq!(fake.state().told.len(), told);
+    assert_eq!(h.leave(B, B), Err(Error::OnlyRoom("B".into())));
 }
 
 #[test]
 fn a_group_outlives_its_coordinator() {
     let (_fake, h) = start(&[&[A, B, C]]);
-    let left = h.leave(A).unwrap();
+    let left = h.leave(A, A).unwrap();
     assert_eq!(
         (left.coordinator.as_str(), left.name().as_str()),
         (B, "B + C")
@@ -62,7 +67,7 @@ fn a_room_is_kept_playing_alone() {
     for keep in [A, C] {
         let (fake, h) = start(&[&[A, B, C]]);
         fake.state().uris.insert(A.into(), URL.into());
-        let group = h.keep_only(keep).unwrap();
+        let group = h.keep_only(keep, A).unwrap();
         assert_eq!(group.coordinator, keep);
         assert_eq!(group.rooms.len(), 1);
         assert_eq!(h.groups().len(), 3);
@@ -121,8 +126,7 @@ fn a_group_keeps_its_balance_through_silence() {
     let (fake, h) = start(&[&[A, B]]);
     h.set_volume(B, 60).unwrap();
     for volume in [20, 0, 40] {
-        // Any of its rooms names the group.
-        h.set_group_volume(B, volume).unwrap();
+        h.set_group_volume(A, volume).unwrap();
     }
     assert_eq!(h.group_volume(A).unwrap(), 40);
     assert_eq!((h.volume(A).unwrap(), h.volume(B).unwrap()), (20, 60));
@@ -147,12 +151,12 @@ fn a_change_reported_late_is_waited_for() {
     fake.state().lag = 3;
     // B has to stand alone before it can follow A.
     assert_eq!(h.join(B, A).unwrap().name(), "A + B");
-    assert_eq!(h.leave(A).unwrap().coordinator, B);
+    assert_eq!(h.leave(A, A).unwrap().coordinator, B);
 
     // A may hand over only once B has left.
     let (fake, h) = start(&[&[A, B, C]]);
     fake.state().lag = 2;
-    assert_eq!(h.keep_only(C).unwrap().name(), "C");
+    assert_eq!(h.keep_only(C, A).unwrap().name(), "C");
 
     let (fake, h) = start(&[&[A, B]]);
     {
@@ -170,7 +174,7 @@ fn a_change_reported_late_is_waited_for() {
 fn a_change_that_fails_half_way_is_known() {
     let (fake, h) = start(&[&[A, B, C]]);
     fake.state().away.push(C.into());
-    assert!(matches!(h.keep_only(A), Err(Error::Unreachable { .. })));
+    assert!(matches!(h.keep_only(A, A), Err(Error::Unreachable { .. })));
     h.refresh().unwrap();
     assert_eq!(h.group_of(A).unwrap().name(), "A + C");
 }
@@ -284,8 +288,122 @@ fn a_room_silenced_stays_silent_when_it_stops_answering() {
     h.set_volume(B, 0).unwrap();
     fake.state().away.push(B.into());
     // Here or in the Sonos app, B was silenced, and it cannot say so.
-    assert!(h.set_group_volume(A, 30).is_err());
+    h.set_group_volume(A, 30).unwrap();
+    assert_eq!(fake.state().volumes[A], 30);
     assert_eq!(fake.state().volumes[B], 0);
+}
+
+#[test]
+fn a_room_that_does_not_answer_holds_up_no_other() {
+    let (fake, h) = start(&[&[A, B]]);
+    let volumes = || {
+        let state = fake.state();
+        (state.volumes[A], state.volumes[B])
+    };
+    h.set_volume(B, 60).unwrap();
+    h.set_group_volume(A, 40).unwrap();
+    fake.state().away.push(B.into());
+    h.set_group_volume(A, 0).unwrap();
+    assert_eq!(volumes(), (0, 60));
+    // Back, it takes its share again.
+    fake.state().away.clear();
+    h.set_group_volume(A, 20).unwrap();
+    assert_eq!(volumes(), (10, 30));
+}
+
+#[test]
+fn a_room_that_comes_back_finds_its_share() {
+    let lost_and_back = |a: u8, b: u8, steps: &[(bool, u8)]| {
+        let (fake, h) = start(&[&[A, B]]);
+        fake.state().volumes.extend([(A.into(), a), (B.into(), b)]);
+        for (away, volume) in steps {
+            fake.state().away = if *away { vec![B.into()] } else { vec![] };
+            h.set_group_volume(A, *volume).unwrap();
+        }
+        let state = fake.state();
+        (state.volumes[A], state.volumes[B])
+    };
+    // A is silent next to B, and stays so on its own.
+    assert_eq!(lost_and_back(0, 60, &[(false, 30), (true, 30)]), (0, 60));
+    // B answers for the first time once A is silenced.
+    assert_eq!(lost_and_back(20, 60, &[(true, 0), (false, 40)]), (20, 60));
+    // Or once A is louder.
+    assert_eq!(lost_and_back(20, 60, &[(true, 60), (false, 30)]), (30, 30));
+}
+
+#[test]
+fn a_room_set_on_its_own_counts_though_it_was_missing() {
+    let (fake, h) = start(&[&[A, B]]);
+    fake.state().away.push(B.into());
+    h.set_group_volume(A, 0).unwrap();
+    fake.state().away.clear();
+    h.set_volume(B, 60).unwrap();
+    h.set_group_volume(A, 40).unwrap();
+    assert_eq!((h.volume(A).unwrap(), h.volume(B).unwrap()), (0, 80));
+}
+
+#[test]
+fn rooms_that_come_back_together_find_their_share() {
+    let (fake, h) = start(&[&[A, B, C]]);
+    for (room, volume) in [(A, 20), (B, 60), (C, 40)] {
+        fake.state().volumes.insert(room.into(), volume);
+    }
+    fake.state().away = vec![C.into()];
+    h.set_group_volume(A, 40).unwrap();
+    fake.state().away = vec![B.into(), C.into()];
+    h.set_group_volume(A, 0).unwrap();
+    fake.state().away.clear();
+    h.set_group_volume(A, 40).unwrap();
+    let state = fake.state();
+    let volumes = [A, B, C].map(|room| state.volumes[room]);
+    assert_eq!(volumes, [20, 60, 40]);
+}
+
+#[test]
+fn a_volume_taken_without_an_answer_is_known_when_the_room_comes_back() {
+    let (fake, h) = start(&[&[A, B]]);
+    h.set_volume(B, 60).unwrap();
+    h.set_group_volume(A, 40).unwrap();
+    // B takes the silence, but its answer is lost.
+    fake.state().mute = Some((B.into(), "SetVolume".into()));
+    assert!(h.set_group_volume(A, 0).is_err());
+    fake.state().mute = None;
+    fake.state().away.push(B.into());
+    h.set_group_volume(A, 30).unwrap();
+    fake.state().away.clear();
+    h.set_group_volume(A, 40).unwrap();
+    assert_eq!((h.volume(A).unwrap(), h.volume(B).unwrap()), (20, 60));
+}
+
+#[test]
+fn a_group_somebody_else_made_is_left_alone() {
+    // Asked for in A's group, B is in D's by then.
+    let (fake, h) = start(&[&[A, B], &[D, C]]);
+    fake.state().regroup(B, D);
+    let groups = fake.state().groups.clone();
+    assert_eq!(h.leave(B, A).unwrap().name(), "A");
+    assert_eq!(h.keep_only(B, A), Err(Error::UnknownRoom(B.into())));
+    assert_eq!(fake.state().groups, groups);
+    // So is A.
+    fake.state().regroup(A, D);
+    assert_eq!(h.leave(B, A), Err(Error::NotLeading(A.into())));
+    assert_eq!(h.set_group_volume(A, 50), Err(Error::NotLeading(A.into())));
+    assert_eq!(h.volume(C).unwrap(), 20);
+}
+
+#[test]
+fn a_new_coordinator_slow_to_tell_what_it_plays_is_found() {
+    let (fake, h) = start(&[&[A, B]]);
+    fake.state().take_out(A);
+    let players = [A.to_owned(), B.to_owned()];
+    let followed = std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(400));
+            fake.state().uris.insert(B.into(), URL.into());
+        });
+        h.follow(A, &players, Duration::ZERO, |uri| uri == URL)
+    });
+    assert!(matches!(followed, Ok(Followed::Moved(g)) if g.coordinator == B));
 }
 
 #[test]
@@ -293,33 +411,33 @@ fn a_change_by_someone_else_meanwhile_is_not_taken_for_ours() {
     // Someone takes B out just after the command is taken.
     let (fake, h) = start(&[&[A, B, C]]);
     fake.state().meanwhile = Some(Box::new(|state| state.take_out(B)));
-    assert_eq!(h.leave(C).unwrap().coordinator, A);
+    assert_eq!(h.leave(C, A).unwrap().coordinator, A);
 
     // The coordinator goes to D's group, and leads no more.
     let (fake, h) = start(&[&[A, B, C], &[D]]);
     fake.state().meanwhile = Some(Box::new(|state| state.regroup(A, D)));
-    assert_eq!(h.leave(C), Err(Error::Unconfirmed));
+    assert_eq!(h.leave(C, A), Err(Error::Unconfirmed));
 
     // The room left behind follows D by then.
     let (fake, h) = start(&[&[A, B], &[D]]);
     fake.state().meanwhile = Some(Box::new(|state| state.regroup(B, D)));
-    assert_eq!(h.leave(A), Err(Error::Unconfirmed));
+    assert_eq!(h.leave(A, A), Err(Error::Unconfirmed));
 
     // C goes to D's group before its turn to be taken out.
     let (fake, h) = start(&[&[A, B, C], &[D]]);
     fake.state().meanwhile = Some(Box::new(|state| state.regroup(C, D)));
-    assert_eq!(h.keep_only(A).unwrap().name(), "A");
+    assert_eq!(h.keep_only(A, A).unwrap().name(), "A");
     assert!(fake.state().groups.contains(&vec![D.into(), C.into()]));
 
     // The others are split up, and either part may have the music.
     let (fake, h) = start(&[&[A, B, C]]);
     fake.state().meanwhile = Some(Box::new(|state| state.take_out(C)));
-    assert_eq!(h.leave(A), Err(Error::Unconfirmed));
+    assert_eq!(h.leave(A, A), Err(Error::Unconfirmed));
 
     // C is moved to D's group, which stays as it is.
     let (fake, h) = start(&[&[A, B, C], &[D]]);
     fake.state().meanwhile = Some(Box::new(|state| state.regroup(C, D)));
-    assert_eq!(h.keep_only(C), Err(Error::Unconfirmed));
+    assert_eq!(h.keep_only(C, A), Err(Error::Unconfirmed));
     assert!(fake.state().groups.contains(&vec![D.into(), C.into()]));
 }
 
@@ -452,7 +570,7 @@ fn a_group_made_anew_has_a_new_balance() {
     h.set_volume(A, 80).unwrap();
     h.set_volume(B, 0).unwrap();
     h.set_group_volume(A, 0).unwrap();
-    h.leave(B).unwrap();
+    h.leave(B, A).unwrap();
     h.join(B, A).unwrap();
     h.set_group_volume(A, 50).unwrap();
     assert_eq!((h.volume(A).unwrap(), h.volume(B).unwrap()), (50, 50));
@@ -483,4 +601,48 @@ fn the_question_stays_open_if_the_coordinator_does_not_answer() {
     let players = [A.to_owned(), B.to_owned()];
     let followed = h.follow(A, &players, Duration::ZERO, |uri| uri == URL);
     assert!(matches!(followed, Err(Error::Unreachable { .. })));
+}
+
+/// A client that never connects.
+struct Unplugged;
+
+impl Http for Unplugged {
+    fn send(&self, request: &Request<'_>) -> Result<Response, Failure> {
+        assert!(request.body.unwrap().contains("GetZoneGroupState"));
+        Err(Failure {
+            reason: format!("no cable to {}", request.url.path()),
+            sent: false,
+        })
+    }
+}
+
+#[test]
+fn requests_go_through_the_client_given() {
+    let answer = Household::at_with("192.0.2.1", Arc::new(Unplugged));
+    let Err(Error::Unreachable { host, reason, sent }) = answer else {
+        panic!("{answer:?}");
+    };
+    assert_eq!((host.as_str(), sent), ("192.0.2.1", false));
+    assert_eq!(reason, "no cable to /ZoneGroupTopology/Control");
+}
+
+#[test]
+fn a_request_nobody_took_was_not_sent() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", closed.local_addr().unwrap());
+    drop(closed);
+    assert!(matches!(
+        Household::at(&url),
+        Err(Error::Unreachable { sent: false, .. })
+    ));
+}
+
+#[test]
+fn the_player_that_answered_last_is_asked_first() {
+    let (fake, h) = start(&[&[A], &[B]]);
+    fake.state().away.push(A.into());
+    h.refresh().unwrap();
+    let asked = fake.state().asked.len();
+    h.refresh().unwrap();
+    assert_eq!(fake.state().asked[asked..], [B]);
 }

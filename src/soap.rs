@@ -1,13 +1,12 @@
 //! UPnP actions over HTTP.
 
-use std::io::ErrorKind;
 use std::time::{Duration, Instant};
 
 use roxmltree::Document;
-use ureq::Agent;
 use url::Url;
 
 use crate::Error;
+use crate::http::{Failure, Http, Request, Response};
 
 /// A Sonos player's service, at the path every player serves it on.
 #[derive(Debug, Clone, Copy)]
@@ -34,75 +33,52 @@ impl Service {
     }
 }
 
-/// The longest body read, in bytes.
-const MAX_BODY: u64 = 1 << 20;
-
 /// The longest a request takes.
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The longest a connection takes. Shorter, to tell a request that was never
-/// sent.
-const CONNECT: Duration = Duration::from_secs(4);
-
-/// Players close idle connections without notice, so none is reused.
-pub(crate) fn agent() -> Agent {
-    Agent::config_builder()
-        .timeout_global(Some(TIMEOUT))
-        .timeout_connect(Some(CONNECT))
-        .http_status_as_error(false)
-        .max_idle_connections(0)
-        .max_redirects(0)
-        // Connect directly to the players.
-        .proxy(None)
-        .build()
-        .new_agent()
-}
-
-fn unreachable(url: &Url, e: &ureq::Error) -> Error {
-    let unsent = match e {
-        ureq::Error::Io(e) => matches!(
-            e.kind(),
-            ErrorKind::ConnectionRefused
-                | ErrorKind::HostUnreachable
-                | ErrorKind::NetworkUnreachable
-        ),
-        ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect)
-        | ureq::Error::HostNotFound
-        | ureq::Error::ConnectionFailed => true,
-        _ => false,
+/// Send a request to the player at `url`.
+fn send(
+    http: &dyn Http,
+    url: &Url,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+    timeout: Duration,
+) -> Result<Response, Error> {
+    let request = Request {
+        url,
+        headers,
+        body,
+        timeout,
     };
-    Error::Unreachable {
-        host: url.host_str().unwrap_or_default().to_owned(),
-        reason: e.to_string(),
-        sent: !unsent,
-    }
+    http.send(&request)
+        .map_err(|Failure { reason, sent }| Error::Unreachable {
+            host: url.host_str().unwrap_or_default().to_owned(),
+            reason,
+            sent,
+        })
 }
 
 /// Fetch `url`, a document describing `what`.
-pub(crate) fn get(agent: &Agent, url: &Url, what: &'static str) -> Result<String, Error> {
-    let mut answer = agent
-        .get(url.as_str())
-        .call()
-        .map_err(|e| unreachable(url, &e))?;
-    if !answer.status().is_success() {
+pub(crate) fn get(http: &dyn Http, url: &Url, what: &'static str) -> Result<String, Error> {
+    let answer = send(http, url, &[], None, TIMEOUT)?;
+    if !is_success(answer.status) {
         return Err(Error::Refused {
             action: what,
-            code: answer.status().as_u16().into(),
+            code: answer.status.into(),
         });
     }
-    answer
-        .body_mut()
-        .with_config()
-        .limit(MAX_BODY)
-        .read_to_string()
-        .map_err(|e| unreachable(url, &e))
+    Ok(answer.body)
+}
+
+fn is_success(status: u16) -> bool {
+    (200..300).contains(&status)
 }
 
 /// Run `action` on `service` of the player at `player`, and return the value
 /// of the `wanted` argument of its answer. Give up at `by`, if that comes
 /// before `TIMEOUT`.
 pub(crate) fn call(
-    agent: &Agent,
+    http: &dyn Http,
     by: Option<Instant>,
     player: &Url,
     service: Service,
@@ -132,26 +108,15 @@ pub(crate) fn call(
          s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body>\
          <u:{action} xmlns:u=\"{urn}\">{args}</u:{action}></s:Body></s:Envelope>"
     );
-    let mut answer = agent
-        .post(url.as_str())
-        .config()
-        .timeout_global(Some(left.min(TIMEOUT)))
-        .build()
-        .header("Content-Type", "text/xml; charset=\"utf-8\"")
-        .header("SOAPACTION", format!("\"{urn}#{action}\""))
-        .send(body)
-        .map_err(|e| unreachable(&url, &e))?;
-    let status = answer.status();
-    let text = answer
-        .body_mut()
-        .with_config()
-        .limit(MAX_BODY)
-        .read_to_string()
-        .map_err(|e| unreachable(&url, &e))?;
+    let headers = [
+        ("Content-Type", "text/xml; charset=\"utf-8\""),
+        ("SOAPACTION", &format!("\"{urn}#{action}\"")),
+    ];
+    let Response { status, body } = send(http, &url, &headers, Some(&body), left.min(TIMEOUT))?;
     let refused = |code| Error::Refused { action, code };
-    let doc = match Document::parse(&text) {
+    let doc = match Document::parse(&body) {
         Ok(doc) => doc,
-        Err(_) if !status.is_success() => return Err(refused(status.as_u16().into())),
+        Err(_) if !is_success(status) => return Err(refused(status.into())),
         Err(e) => {
             return Err(Error::Malformed {
                 what: action,
@@ -159,28 +124,28 @@ pub(crate) fn call(
             });
         }
     };
-    let body = |name: &str| {
+    let part = |name: &str| {
         doc.root_element()
             .children()
             .find(|n| n.tag_name().name() == "Body")?
             .children()
             .find(|n| n.tag_name().name() == name)
     };
-    if let Some(fault) = body("Fault") {
+    if let Some(fault) = part("Fault") {
         let code = fault
             .descendants()
             .find(|n| n.tag_name().name() == "errorCode")
             .and_then(|n| n.text()?.trim().parse().ok());
-        return Err(refused(code.unwrap_or_else(|| status.as_u16().into())));
+        return Err(refused(code.unwrap_or_else(|| status.into())));
     }
-    if !status.is_success() {
-        return Err(refused(status.as_u16().into()));
+    if !is_success(status) {
+        return Err(refused(status.into()));
     }
     let malformed = |reason| Error::Malformed {
         what: action,
         reason,
     };
-    let answer = body(&format!("{action}Response"))
+    let answer = part(&format!("{action}Response"))
         .ok_or_else(|| malformed(format!("no {action}Response")))?;
     let Some(wanted) = wanted else {
         return Ok(String::new());
@@ -203,21 +168,4 @@ fn escape(text: &str) -> String {
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_request_nobody_took_was_not_sent() {
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/", closed.local_addr().unwrap());
-        drop(closed);
-        let answer = get(&agent(), &Url::parse(&url).unwrap(), "nothing");
-        assert!(matches!(
-            answer,
-            Err(Error::Unreachable { sent: false, .. })
-        ));
-    }
 }

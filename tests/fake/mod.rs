@@ -32,6 +32,8 @@ pub struct State {
     /// Set to have each change reported late by that many requests.
     pub lag: usize,
     reported: Vec<Vec<String>>,
+    /// Players that were connected to.
+    pub asked: Vec<String>,
     /// What each player was told, reads left out.
     pub told: Vec<(String, String)>,
 }
@@ -57,6 +59,7 @@ impl Fake {
             late: 0,
             lag: 0,
             reported: Vec::new(),
+            asked: Vec::new(),
             told: Vec::new(),
         }));
         for player in groups.iter().copied().flatten() {
@@ -70,6 +73,7 @@ impl Fake {
             let (state, player) = (state.clone(), (*player).to_owned());
             thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
+                    state.lock().unwrap().asked.push(player.clone());
                     if !state.lock().unwrap().away.contains(&player) {
                         let _ = serve(stream, &player, &state);
                     }

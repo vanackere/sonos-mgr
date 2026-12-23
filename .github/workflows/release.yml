@@ -13,6 +13,8 @@ jobs:
       - uses: actions/checkout@v6
       - name: Check that the tag is the version in Cargo.toml
         run: test "v$(cargo pkgid | sed 's/.*[#@]//')" = "$GITHUB_REF_NAME"
+      - name: Check that the changelog has a dated section for it
+        run: grep -qE "^## \[${GITHUB_REF_NAME#v}\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md
       - run: cargo test --locked
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth

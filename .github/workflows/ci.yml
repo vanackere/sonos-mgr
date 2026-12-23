@@ -18,4 +18,5 @@ jobs:
       - run: cargo fmt --check
         if: matrix.toolchain == 'stable'
       - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features --locked -- -D warnings
       - run: cargo test --locked

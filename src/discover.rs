@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::net::{IpAddr, UdpSocket};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use url::Url;
 
-use crate::{Error, Household};
+use crate::{Error, Household, Http};
 
 const SEARCH: &str = "M-SEARCH * HTTP/1.1\r\n\
     HOST: 239.255.255.250:1900\r\n\
@@ -18,7 +19,13 @@ const SEARCH: &str = "M-SEARCH * HTTP/1.1\r\n\
 ///
 /// The search is a multicast sent through the default interface. Routers do
 /// not forward it, so use [`Household::at`] for players on another network.
+#[cfg(feature = "ureq")]
 pub fn discover(wait: Duration) -> Result<Vec<Household>, Error> {
+    discover_with(wait, crate::http::default_client())
+}
+
+/// Like `discover`, through another HTTP client.
+pub fn discover_with(wait: Duration, http: Arc<dyn Http>) -> Result<Vec<Household>, Error> {
     let failed = |e: std::io::Error| Error::Search(e.to_string());
     let socket = UdpSocket::bind("0.0.0.0:0").map_err(failed)?;
     let started = Instant::now();
@@ -55,7 +62,7 @@ pub fn discover(wait: Duration) -> Result<Vec<Household>, Error> {
         if addresses.contains(&location) {
             continue;
         }
-        let household = match Household::at(location.as_str()) {
+        let household = match Household::at_with(location.as_str(), Arc::clone(&http)) {
             Ok(household) => household,
             Err(e) => {
                 log::info!("no household from {location}: {e}");

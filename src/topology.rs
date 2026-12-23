@@ -46,6 +46,9 @@ impl Group {
     }
 }
 
+/// Far more players than a household can have.
+const MAX_PLAYERS: usize = 256;
+
 /// Read a `ZoneGroupState` document, as `GetZoneGroupState` returns it. For
 /// an event, use [`parse_event`](crate::parse_event).
 pub fn parse_groups(state: &str) -> Result<Vec<Group>, Error> {
@@ -67,6 +70,10 @@ pub fn parse_groups(state: &str) -> Result<Vec<Group>, Error> {
         .map_err(malformed)?;
     if groups.is_empty() {
         return Err(malformed("no zone groups".to_owned()));
+    }
+    // Anything on the network can answer, and each group takes requests.
+    if groups.iter().map(|g| g.players.len()).sum::<usize>() > MAX_PLAYERS {
+        return Err(malformed(format!("more than {MAX_PLAYERS} players")));
     }
     let mut seen = HashSet::new();
     for player in groups.iter().flat_map(|g| &g.players) {
@@ -154,6 +161,24 @@ mod tests {
           <ZoneGroupMember UUID="RINCON_X" Location="http://192.0.2.6:1400/d.xml" ZoneName="BOOST" IsZoneBridge="1"/>
         </ZoneGroup>
       </ZoneGroups><VanishedDevices/></ZoneGroupState>"#;
+
+    #[test]
+    fn a_household_past_all_reason_is_refused() {
+        let group = |n: usize| {
+            format!(
+                r#"<ZoneGroup Coordinator="P{n}" ID="{n}"><ZoneGroupMember UUID="P{n}" Location="http://192.0.2.1:1400/xml/device_description.xml" ZoneName="{n}"/></ZoneGroup>"#
+            )
+        };
+        let state = |n: usize| {
+            let groups: String = (0..n).map(group).collect();
+            format!("<ZoneGroups>{groups}</ZoneGroups>")
+        };
+        assert_eq!(
+            parse_groups(&state(MAX_PLAYERS)).unwrap().len(),
+            MAX_PLAYERS
+        );
+        assert!(parse_groups(&state(MAX_PLAYERS + 1)).is_err());
+    }
 
     #[test]
     fn a_group_is_named_for_the_rooms_heard() {

@@ -1,6 +1,6 @@
 [package]
 name = "sonos-mgr"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Group Sonos rooms, set their volumes and follow the music between them, over the local network"
@@ -13,8 +13,21 @@ categories = ["multimedia::audio", "network-programming"]
 log = "0.4"
 roxmltree = "0.21"
 thiserror = "2"
-ureq = { version = "3", default-features = false }
+ureq = { version = "3", default-features = false, optional = true }
 url = "2"
+
+[features]
+default = ["ureq"]
+# The HTTP client. Without it, pass your own.
+ureq = ["dep:ureq"]
+
+[[example]]
+name = "rooms"
+required-features = ["ureq"]
+
+[[test]]
+name = "household"
+required-features = ["ureq"]
 
 [lints.rust]
 unsafe_code = "forbid"
