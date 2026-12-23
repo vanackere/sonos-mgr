@@ -25,6 +25,8 @@
 //! Requests to players go through `ureq` by default. To use another HTTP
 //! client, implement [`Http`].
 
+#![cfg_attr(test, allow(clippy::unwrap_used))]
+
 mod discover;
 mod error;
 mod event;

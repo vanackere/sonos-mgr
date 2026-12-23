@@ -1,5 +1,7 @@
 //! The public API against simulated players.
 
+#![allow(clippy::unwrap_used, clippy::panic)]
+
 mod fake;
 
 use std::sync::Arc;

@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/vanackere/sonos-mgr"
 keywords = ["sonos", "upnp", "audio", "multiroom"]
 categories = ["multimedia::audio", "network-programming"]
+exclude = ["/.agents", "/.github", "/AGENTS.md", "/CLAUDE.md"]
 
 [dependencies]
 log = "0.4"
@@ -32,3 +33,8 @@ required-features = ["ureq"]
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
